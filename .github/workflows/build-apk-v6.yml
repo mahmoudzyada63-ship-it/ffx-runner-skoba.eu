@@ -1,0 +1,346 @@
+name: Build FFX Runner Android V6
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out game source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Apply V6 updates to original game source
+        run: |
+          set -euo pipefail
+          cat > /tmp/ffx-v6.patch <<'FFX_PATCH'
+          diff --git a/game/main.js b/game/main.js
+          --- a/game/main.js
+          +++ b/game/main.js
+          @@ -1,3 +1,4 @@
+          +import { installAndroidLifecycle } from './android-lifecycle.js';
+           // Свързва всичко: свят, кола, камера, бонуси, HUD.
+           //
+           // Симулацията върви на фиксирани стъпки от 0.04 s (havok.timeStep), а
+          @@ -458,8 +459,13 @@
+               }
+             }
+           
+          +  const androidLifecycle = installAndroidLifecycle({
+          +    doc: document, win: window, car, engine,
+          +    resetClock: () => { last = performance.now(); accumulator = 0; },
+          +  });
+             const loop = now => {
+          -    const frame = Math.min((now - last) / 1000, 0.25);
+          +    if (androidLifecycle.isSuspended()) { last = now; accumulator = 0; return; }
+          +    const frame = Math.max(0, Math.min((now - last) / 1000, 0.25));
+               accumulator += frame;
+               last = now;
+           
+          diff --git a/game/android-lifecycle.js b/game/android-lifecycle.js
+          new file mode 100644
+          --- /dev/null
+          +++ b/game/android-lifecycle.js
+          @@ -0,0 +1,29 @@
+          +// GPL-3.0; Android lifecycle bridge for the original FFX web port.
+          +export function installAndroidLifecycle({doc, win, car, engine, resetClock}) {
+          +  let suspended = false;
+          +  let resumeAudio = false;
+          +  let audioQueue = Promise.resolve();
+          +  const clearInputs = () => {
+          +    for (const key of Object.keys(car.keys)) car.keys[key] = 0;
+          +    doc.querySelectorAll('#touch .down').forEach(b => b.classList.remove('down'));
+          +  };
+          +  const update = hidden => {
+          +    if (hidden === suspended) return;
+          +    suspended = hidden;
+          +    resetClock();
+          +    clearInputs();
+          +    const ctx = engine.ctx;
+          +    if (hidden) {
+          +      resumeAudio = !!ctx && ctx.state !== 'closed';
+          +      if (resumeAudio) audioQueue = audioQueue.then(() => ctx.suspend()).catch(() => {});
+          +    } else if (resumeAudio && ctx) {
+          +      resumeAudio = false;
+          +      audioQueue = audioQueue.then(() => ctx.resume()).catch(() => {});
+          +    }
+          +  };
+          +  doc.addEventListener('visibilitychange', () => update(doc.hidden));
+          +  win.addEventListener('pagehide', () => update(true));
+          +  win.addEventListener('pageshow', () => update(doc.hidden));
+          +  update(doc.hidden);
+          +  return {isSuspended: () => suspended || doc.hidden};
+          +}
+          diff --git a/qa/smoke_android.sh b/qa/smoke_android.sh
+          new file mode 100644
+          --- /dev/null
+          +++ b/qa/smoke_android.sh
+          @@ -0,0 +1,37 @@
+          +#!/usr/bin/env bash
+          +# Emulator launch and ordinary background/foreground smoke test only.
+          +# Does not verify gameplay, offline content, or recovery after OS process death.
+          +set -euo pipefail
+          +apk=$1
+          +pkg=$2
+          +out=$3
+          +mkdir -p "$out"
+          +trap 'adb logcat -d -b crash > "$out/crash-log.txt" 2>&1 || true; adb shell dumpsys activity activities > "$out/activity.txt" 2>&1 || true' EXIT
+          +adb install "$apk"
+          +adb logcat -b crash -c
+          +component=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$pkg" | tr -d '\r' | tail -n1)
+          +[[ "$component" == "$pkg/"* ]] || { echo "Launcher not resolved: $component"; exit 1; }
+          +launch() {
+          +  adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$component" | tee -a "$out/launch.txt"
+          +  for i in {1..25}; do
+          +    if adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' | grep -F "$pkg/" >/dev/null; then return 0; fi
+          +    sleep 1
+          +  done
+          +  echo "App did not become foreground"; return 1
+          +}
+          +process_id() { adb shell pidof "$pkg" | tr -d '\r' | awk '{print $1}'; }
+          +launch
+          +sleep 8
+          +before=$(process_id)
+          +[[ -n "$before" ]]
+          +adb exec-out screencap -p > "$out/first-launch.png"
+          +adb shell input keyevent KEYCODE_HOME
+          +sleep 3
+          +[[ $(process_id) == "$before" ]] || { echo "Process died after Home"; exit 1; }
+          +launch
+          +sleep 5
+          +[[ $(process_id) == "$before" ]] || { echo "Process restarted on return"; exit 1; }
+          +adb exec-out screencap -p > "$out/after-return.png"
+          +adb logcat -d -b crash > "$out/crash-log.txt"
+          +if grep -F "Process: $pkg," "$out/crash-log.txt"; then echo "App crash found"; exit 1; fi
+          +printf '%s\n' 'PASS: install, launcher, foreground, ordinary background/return, same process.' 'NOT TESTED: actual gameplay, original assets, touch, offline, low-memory restore or ARM tablet.' > "$out/result.txt"
+          diff --git a/qa/verify_apk.py b/qa/verify_apk.py
+          new file mode 100644
+          --- /dev/null
+          +++ b/qa/verify_apk.py
+          @@ -0,0 +1,33 @@
+          +"""Verify a built APK using official Android SDK utilities; no emulator required."""
+          +import argparse, os, subprocess, zipfile, xml.etree.ElementTree as ET
+          +from pathlib import Path
+          +A='{http://schemas.android.com/apk/res/android}'
+          +
+          +def check_manifest(xml, expected):
+          +    m=ET.fromstring(xml)
+          +    if m.get('package')!=expected: raise ValueError('Unexpected application ID')
+          +    app=m.find('application')
+          +    if app.get(A+'appCategory') not in ('game','0','0x0','0x00000000'): raise ValueError('Game category missing')
+          +    if not app.get(A+'icon'): raise ValueError('Launcher icon missing')
+          +    launchers=[a for a in app.findall('activity') if any(c.get(A+'name')=='android.intent.category.LAUNCHER' for c in a.findall('intent-filter/category'))]
+          +    if len(launchers)!=1 or launchers[0].get(A+'screenOrientation') not in ('landscape','sensorLandscape','reverseLandscape','6','0','8'): raise ValueError('Landscape launcher missing')
+          +
+          +def check_zip(path, game):
+          +    required={'assets/public/index.html','AndroidManifest.xml','classes.dex'}
+          +    required.add('assets/public/vendor/three/build/three.module.js' if game=='ffx' else 'assets/public/openclaw.wasm')
+          +    with zipfile.ZipFile(path) as z:
+          +        if z.testzip(): raise ValueError('Corrupt APK entry')
+          +        names=set(z.namelist())
+          +        if required-names: raise ValueError('Missing: '+str(required-names))
+          +        if any(z.getinfo(n).file_size==0 for n in required): raise ValueError('Empty required resource')
+          +        if game=='claw' and any(n.rsplit('/',1)[-1].upper()=='CLAW.REZ' for n in names): raise ValueError('Original game content must be imported locally')
+          +
+          +def main():
+          +    p=argparse.ArgumentParser();p.add_argument('apk');p.add_argument('game',choices=['ffx','claw']);p.add_argument('package');p.add_argument('build_tools');a=p.parse_args()
+          +    sdk=Path(os.environ.get('ANDROID_HOME') or os.environ['ANDROID_SDK_ROOT'])
+          +    check_zip(a.apk,a.game)
+          +    subprocess.run([str(sdk/'build-tools'/a.build_tools/'apksigner'),'verify','--verbose',a.apk],check=True)
+          +    xml=subprocess.check_output(['apkanalyzer','manifest','print',a.apk],text=True)
+          +    check_manifest(xml,a.package)
+          +    print('PASS: APK ZIP integrity, required assets, signature, package, game category, landscape launcher and icon declaration. Runtime not tested.')
+          +if __name__=='__main__': main()
+          diff --git a/tests/android-lifecycle.test.mjs b/tests/android-lifecycle.test.mjs
+          new file mode 100644
+          --- /dev/null
+          +++ b/tests/android-lifecycle.test.mjs
+          @@ -0,0 +1,19 @@
+          +import assert from 'node:assert/strict';
+          +import {readFile} from 'node:fs/promises';
+          +const source = await readFile(new URL('../game/android-lifecycle.js', import.meta.url),'utf8');
+          +const {installAndroidLifecycle} = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+          +const doc = new EventTarget(); doc.hidden = false;
+          +const win = new EventTarget();
+          +let clearCount=0; doc.querySelectorAll=()=>[{classList:{remove:()=>clearCount++}}];
+          +const car={keys:{left:1,forward:1}}; let clockResets=0, audio=[];
+          +const engine={ctx:{state:'running',suspend:async()=>audio.push('suspend'),resume:async()=>audio.push('resume')}};
+          +const lifecycle=installAndroidLifecycle({doc,win,car,engine,resetClock:()=>clockResets++});
+          +assert.equal(lifecycle.isSuspended(),false);
+          +doc.hidden=true; doc.dispatchEvent(new Event('visibilitychange'));
+          +assert.equal(lifecycle.isSuspended(),true); assert.deepEqual(car.keys,{left:0,forward:0});
+          +win.dispatchEvent(new Event('pagehide')); assert.equal(clockResets,1);
+          +doc.hidden=false; win.dispatchEvent(new Event('pageshow'));
+          +assert.equal(lifecycle.isSuspended(),false); assert.equal(clockResets,2);
+          +await new Promise(resolve=>setImmediate(resolve));
+          +assert.deepEqual(audio,['suspend','resume']); assert.equal(clearCount,2);
+          +console.log('PASS: hidden/visible, duplicate events, input reset, clock reset, audio suspend/resume');
+          FFX_PATCH
+          if git apply --check /tmp/ffx-v6.patch; then
+            git apply /tmp/ffx-v6.patch
+          elif git apply --reverse --check /tmp/ffx-v6.patch; then
+            echo "V6 source changes already present"
+          else
+            echo "Source differs from verified original; refusing to overwrite" >&2
+            exit 1
+          fi
+      - name: Test game lifecycle
+        run: node tests/android-lifecycle.test.mjs
+      - name: Install Android SDK 35
+        run: |
+          command -v sdkmanager
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+      - name: Install Capacitor and the original Three.js version
+        run: |
+          npm init -y
+          npm install --save-exact @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 three@0.186.0
+      - name: Prepare offline game files
+        run: |
+          set -euo pipefail
+          mkdir -p www/vendor/three
+          cp -R index.html version.txt game assets tools www/
+          cp LICENSE www/LICENSE.txt
+          cp CREDITS www/CREDITS.txt
+          cp -R node_modules/three/build node_modules/three/examples node_modules/three/src www/vendor/three/
+          cp node_modules/three/LICENSE www/vendor/three/LICENSE
+          python3 - <<'PY'
+          from pathlib import Path
+          page = Path('www/index.html')
+          original = page.read_text(encoding='utf-8')
+          cdn = 'https://cdn.jsdelivr.net/npm/three@0.186.0/'
+          assert original.count(cdn) == 2, 'Unexpected Three.js import map; review source before building.'
+          page.write_text(original.replace(cdn, './vendor/three/'), encoding='utf-8')
+          for filename in ['build/three.module.js', 'examples/jsm/loaders/GLTFLoader.js']:
+              assert (Path('www/vendor/three') / filename).is_file(), filename
+          PY
+          for f in www/game/*.js; do node --input-type=module --check < "$f"; done
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "org.ffxrunner.offline",
+            "appName": "FFX Runner",
+            "webDir": "www",
+            "server": {"androidScheme": "https"},
+            "android": {"allowMixedContent": false}
+          }
+          JSON
+      - name: Create Android app
+        run: |
+          npx cap add android
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('android/app/src/main/AndroidManifest.xml')
+          manifest = path.read_text()
+          key = 'android:name=".MainActivity"'
+          assert manifest.count(key) == 1, 'MainActivity declaration not found'
+          import shutil
+          import xml.etree.ElementTree as ET
+          ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', ns)
+          tree = ET.parse(path)
+          app = tree.getroot().find('application')
+          activity = next(a for a in app.findall('activity') if a.get('{'+ns+'}name') == '.MainActivity')
+          activity.set('{'+ns+'}screenOrientation', 'sensorLandscape')
+          app.set('{'+ns+'}appCategory', 'game')
+          app.set('{'+ns+'}icon', '@drawable/ffx_launcher')
+          app.set('{'+ns+'}roundIcon', '@drawable/ffx_launcher')
+          drawable = path.parent / 'res/drawable-nodpi'
+          drawable.mkdir(parents=True, exist_ok=True)
+          shutil.copyfile('www/assets/ui/ffx.png', drawable / 'ffx_launcher.png')
+          tree.write(path, encoding='utf-8', xml_declaration=True)
+          PY
+          cat > android/app/src/main/java/org/ffxrunner/offline/MainActivity.java <<'JAVA'
+          package org.ffxrunner.offline;
+
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  enterFullscreen();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) enterFullscreen();
+              }
+
+              private void enterFullscreen() {
+                  WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(
+                      getWindow(), getWindow().getDecorView());
+                  controller.setSystemBarsBehavior(
+                      WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                  controller.hide(WindowInsetsCompat.Type.systemBars());
+              }
+          }
+          JAVA
+          npx cap sync android
+      - name: Build installable test APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+      - name: Verify APK and collect files
+        run: |
+          mkdir -p output
+          cp android/app/build/outputs/apk/debug/app-debug.apk output/FFX-Runner.apk
+          unzip -tq output/FFX-Runner.apk
+          unzip -Z1 output/FFX-Runner.apk | grep -Fx 'assets/public/vendor/three/build/three.module.js'
+          unzip -Z1 output/FFX-Runner.apk | grep -Fx 'assets/public/index.html'
+          unzip -Z1 output/FFX-Runner.apk | grep -E 'res/.*ffx_launcher|res/.*\.png' >/dev/null
+      - name: Validate signed APK and launcher
+        run: python3 qa/verify_apk.py output/FFX-Runner.apk ffx org.ffxrunner.offline 35.0.0
+      - name: Enable KVM for Android smoke test
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install and launch APK on Android test emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash "$GITHUB_WORKSPACE/qa/smoke_android.sh" "$GITHUB_WORKSPACE/output/FFX-Runner.apk" org.ffxrunner.offline "$GITHUB_WORKSPACE/smoke-results"
+      - name: Preserve emulator test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Android-smoke-results
+          path: smoke-results/
+          if-no-files-found: ignore
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFX-Runner-Android
+          path: output/FFX-Runner.apk
+          if-no-files-found: error
+      - name: Collect corresponding source and licenses
+        run: |
+          tar --exclude='android/.gradle' --exclude='android/app/build' --exclude='android/build' --exclude='android/app/src/main/assets/public' -czf output/FFX-Runner-source.tar.gz www android package.json package-lock.json capacitor.config.json LICENSE CREDITS .github/workflows qa tests
+      - name: Upload source
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFX-Runner-source
+          path: output/FFX-Runner-source.tar.gz
+          if-no-files-found: error
