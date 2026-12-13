@@ -1,0 +1,145 @@
+name: Build FFX Runner Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out game source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android build tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Install dependencies
+        run: |
+          npm init -y
+          npm install --save-exact @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 three@0.186.0
+
+      - name: Prepare offline game files
+        run: |
+          set -euo pipefail
+          mkdir -p www/vendor/three
+          cp -R index.html version.txt game assets www/
+          cp LICENSE www/LICENSE.txt
+          cp CREDITS www/CREDITS.txt
+          cp -R node_modules/three/build node_modules/three/examples node_modules/three/src www/vendor/three/
+          cp node_modules/three/LICENSE www/vendor/three/LICENSE
+          python3 - <<'PY'
+          from pathlib import Path
+          page = Path('www/index.html')
+          original = page.read_text(encoding='utf-8')
+          cdn = 'https://cdn.jsdelivr.net/npm/three@0.186.0/'
+          assert original.count(cdn) == 2
+          page.write_text(original.replace(cdn, './vendor/three/'), encoding='utf-8')
+          for filename in ['build/three.module.js', 'examples/jsm/loaders/GLTFLoader.js']:
+              assert (Path('www/vendor/three') / filename).is_file(), filename
+          PY
+          for f in www/game/*.js; do node --input-type=module --check < "$f"; done
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "org.ffxrunner.offline",
+            "appName": "FFX Runner",
+            "webDir": "www",
+            "server": {"androidScheme": "https"},
+            "android": {"allowMixedContent": false}
+          }
+          JSON
+
+      - name: Create Android app
+        run: |
+          npx cap add android
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('android/app/src/main/AndroidManifest.xml')
+          manifest = path.read_text()
+          key = 'android:name=".MainActivity"'
+          assert manifest.count(key) == 1
+          path.write_text(manifest.replace(key, key + '\n            android:screenOrientation="sensorLandscape"'))
+          PY
+          cat > android/app/src/main/java/org/ffxrunner/offline/MainActivity.java <<'JAVA'
+          package org.ffxrunner.offline;
+
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  enterFullscreen();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) enterFullscreen();
+              }
+
+              private void enterFullscreen() {
+                  WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(
+                      getWindow(), getWindow().getDecorView());
+                  controller.setSystemBarsBehavior(
+                      WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                  controller.hide(WindowInsetsCompat.Type.systemBars());
+              }
+          }
+          JAVA
+          npx cap sync android
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Verify APK
+        run: |
+          mkdir -p output
+          cp android/app/build/outputs/apk/debug/app-debug.apk output/FFX-Runner.apk
+          unzip -tq output/FFX-Runner.apk
+          unzip -Z1 output/FFX-Runner.apk | grep -Fx 'assets/public/vendor/three/build/three.module.js'
+          unzip -Z1 output/FFX-Runner.apk | grep -Fx 'assets/public/index.html'
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFX-Runner-Android
+          path: output/FFX-Runner.apk
+          if-no-files-found: error
+
+      - name: Collect source and licenses
+        run: |
+          tar --exclude='android/.gradle' --exclude='android/app/build' --exclude='android/build' --exclude='android/app/src/main/assets/public' -czf output/FFX-Runner-source.tar.gz www android package.json package-lock.json capacitor.config.json LICENSE CREDITS .github/workflows
+
+      - name: Upload source
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFX-Runner-source
+          path: output/FFX-Runner-source.tar.gz
+          if-no-files-found: error
